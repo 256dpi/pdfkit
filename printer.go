@@ -32,6 +32,13 @@ var ErrProcessTimeout = errors.New("process timeout")
 // ErrClosed is returned if the printer has been closed.
 var ErrClosed = errors.New("closed")
 
+// ErrBrowserTimeout is returned if the browser did not start or close within
+// the browser timeout, after which it has been killed.
+var ErrBrowserTimeout = errors.New("browser timeout")
+
+// DefaultBrowserTimeout is the browser timeout of a config that sets none.
+const DefaultBrowserTimeout = 30 * time.Second
+
 var awaitFonts = `
 	(async function() {
 		await document.fonts.ready;
@@ -66,6 +73,15 @@ type Config struct {
 	ServerPort  int
 	Logger      func(interface{})
 	NoSandBox   bool
+
+	// ExecPath is the browser to run. If empty, Chrome or Chromium is looked
+	// up where chromedp finds them.
+	ExecPath string
+
+	// BrowserTimeout bounds how long the printer waits for the browser to
+	// start and to close, after which it kills it. Defaults to
+	// DefaultBrowserTimeout.
+	BrowserTimeout time.Duration
 }
 
 // Printer prints web pages as PDFs.
@@ -75,6 +91,7 @@ type Printer struct {
 	queue   chan *job
 	server  *aside.Task
 	addr    string
+	timeout time.Duration
 	group   sync.WaitGroup
 	jobs    sync.Map
 	mutex   sync.RWMutex
@@ -90,6 +107,13 @@ func CreatePrinter(config Config) (*Printer, error) {
 		return nil, fmt.Errorf("negative or zero concurrency")
 	} else if config.ServerPort <= 0 {
 		return nil, fmt.Errorf("negative server port")
+	} else if config.BrowserTimeout < 0 {
+		return nil, fmt.Errorf("negative browser timeout")
+	}
+
+	// set default browser timeout
+	if config.BrowserTimeout == 0 {
+		config.BrowserTimeout = DefaultBrowserTimeout
 	}
 
 	// prepare context
@@ -100,6 +124,9 @@ func CreatePrinter(config Config) (*Printer, error) {
 	execOpts := chromedp.DefaultExecAllocatorOptions[:]
 	if config.NoSandBox {
 		execOpts = append(execOpts, chromedp.NoSandbox)
+	}
+	if config.ExecPath != "" {
+		execOpts = append(execOpts, chromedp.ExecPath(config.ExecPath))
 	}
 	ctx, cancel1 := chromedp.NewExecAllocator(ctx, execOpts...)
 
@@ -116,8 +143,16 @@ func CreatePrinter(config Config) (*Printer, error) {
 		}
 	}()
 
-	// allocate browser
-	err := chromedp.Do(ctx)
+	// allocate browser, killing it if it does not answer in time, as chromedp
+	// waits for it without a deadline: a browser that never answers, such as
+	// one that is being updated or starts under heavy load, would otherwise
+	// block the caller forever
+	err := bounded(config.BrowserTimeout, func() error {
+		return chromedp.Do(ctx)
+	}, func() {
+		cancel2()
+		cancel1()
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -129,9 +164,10 @@ func CreatePrinter(config Config) (*Printer, error) {
 			cancel2()
 			cancel1()
 		},
-		addr:   "http://0.0.0.0:" + strconv.Itoa(config.ServerPort),
-		queue:  make(chan *job, config.QueueSize),
-		logger: config.Logger,
+		addr:    "http://0.0.0.0:" + strconv.Itoa(config.ServerPort),
+		timeout: config.BrowserTimeout,
+		queue:   make(chan *job, config.QueueSize),
+		logger:  config.Logger,
 	}
 
 	// prepare server
@@ -465,8 +501,10 @@ func (p *Printer) Close() error {
 	// stop server
 	err1 := p.server.Stop()
 
-	// cancel context
-	err2 := chromedp.Cancel(p.context)
+	// close browser, killing it if it does not close in time
+	err2 := bounded(p.timeout, func() error {
+		return chromedp.Cancel(p.context)
+	}, p.cancel)
 
 	// check error
 	if err1 != nil {
@@ -476,6 +514,35 @@ func (p *Printer) Close() error {
 	}
 
 	return nil
+}
+
+// bounded runs fn and returns its error. If fn does not return within the
+// timeout, it calls stop, which must make fn return, and returns
+// ErrBrowserTimeout once fn returned or a second has passed.
+func bounded(timeout time.Duration, fn func() error, stop func()) error {
+	// run function
+	done := make(chan error, 1)
+	go func() {
+		done <- fn()
+	}()
+
+	// await function or timeout
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+	}
+
+	// stop function and await it briefly
+	stop()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+	}
+
+	return ErrBrowserTimeout
 }
 
 func makeID() string {

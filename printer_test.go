@@ -159,6 +159,33 @@ func TestPrinterClose(t *testing.T) {
 	assert.Equal(t, ErrClosed, err)
 }
 
+func TestPrinterBrowserTimeout(t *testing.T) {
+	// a browser that starts but never answers
+	browser := filepath.Join(t.TempDir(), "browser")
+	err := os.WriteFile(browser, []byte("#!/bin/sh\nexec sleep 60\n"), 0755)
+	assert.NoError(t, err)
+
+	start := time.Now()
+	printer, err := CreatePrinter(Config{
+		QueueSize:      1,
+		Concurrency:    1,
+		ServerPort:     1337,
+		NoSandBox:      *noSandbox,
+		ExecPath:       browser,
+		BrowserTimeout: 500 * time.Millisecond,
+	})
+	assert.Equal(t, ErrBrowserTimeout, err)
+	assert.Nil(t, printer)
+	assert.Less(t, time.Since(start), 3*time.Second)
+
+	_, err = CreatePrinter(Config{
+		Concurrency:    1,
+		ServerPort:     1337,
+		BrowserTimeout: -time.Second,
+	})
+	assert.Error(t, err)
+}
+
 func BenchmarkPrinter(b *testing.B) {
 	printer, err := CreatePrinter(Config{
 		QueueSize:   runtime.GOMAXPROCS(0),
