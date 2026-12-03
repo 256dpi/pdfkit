@@ -312,9 +312,10 @@ func (p *Printer) print(ctx context.Context, url, data string) ([]byte, error) {
 			p.logger(ev)
 		}
 
-		// check for errors
+		// check for errors, ignoring a missing favicon, which browsers request
+		// for every page and which is no error of the page
 		if ev, ok := ev.(*log.EventEntryAdded); ok {
-			if ev.Entry.Level == log.EntryLevelError {
+			if ev.Entry.Level == log.EntryLevelError && !strings.HasSuffix(ev.Entry.URL, "/favicon.ico") {
 				logMutex.Lock()
 				logErrors = append(logErrors, fmt.Sprintf("%s (%s)", ev.Entry.Text, ev.Entry.URL))
 				logMutex.Unlock()
