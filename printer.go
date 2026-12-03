@@ -20,8 +20,6 @@ import (
 	"github.com/chromedp/cdproto/log"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
-	"github.com/chromedp/cdproto/runtime"
-	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 )
 
@@ -119,7 +117,7 @@ func CreatePrinter(config Config) (*Printer, error) {
 	}()
 
 	// allocate browser
-	err := chromedp.Run(ctx)
+	err := chromedp.Do(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -290,42 +288,25 @@ func (p *Printer) print(ctx context.Context, url, data string) ([]byte, error) {
 		return nil, err
 	}
 
-	// create a browser context, disposed using the printer context so that it
-	// is also disposed if the job timed out
-	browser := chromedp.FromContext(p.context).Browser
-	browserContext, err := target.CreateBrowserContext().WithDisposeOnDetach(true).Do(cdp.WithExecutor(ctx, browser))
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = target.DisposeBrowserContext(browserContext).Do(cdp.WithExecutor(p.context, browser))
-	}()
-
-	// create target in a new window, browsers do not open a tab in a new
-	// browser context that has no window
-	targetID, err := target.CreateTarget("about:blank").
-		WithBrowserContextID(browserContext).
-		WithNewWindow(true).
-		Do(cdp.WithExecutor(ctx, browser))
-	if err != nil {
-		return nil, err
-	}
-
-	// create sub context
-	ctx, cancel := chromedp.NewContext(ctx, chromedp.WithTargetID(targetID))
+	// create a tab in a new browser context and a new window, browsers do not
+	// open a tab in a new browser context that has no window; the context
+	// disposes the browser context when it is done, with a context of its own
+	// so that it is also disposed if the job timed out
+	ctx, cancel := chromedp.NewContext(ctx, chromedp.WithNewBrowserContext())
 	defer cancel()
-	defer func() {
-		_ = chromedp.Cancel(ctx)
-	}()
 
 	// attach logger if available
 	if p.logger != nil {
-		chromedp.ListenBrowser(ctx, p.logger)
+		err = chromedp.ListenBrowser(ctx, p.logger)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// collect errors
+	var logMutex sync.Mutex
 	var logErrors []string
-	chromedp.ListenTarget(ctx, func(ev interface{}) {
+	err = chromedp.Listen(ctx, func(ev any) {
 		// log if available
 		if p.logger != nil {
 			p.logger(ev)
@@ -333,40 +314,49 @@ func (p *Printer) print(ctx context.Context, url, data string) ([]byte, error) {
 
 		// check for errors
 		if ev, ok := ev.(*log.EventEntryAdded); ok {
-			if ev.Entry.Level == log.LevelError {
+			if ev.Entry.Level == log.EntryLevelError {
+				logMutex.Lock()
 				logErrors = append(logErrors, fmt.Sprintf("%s (%s)", ev.Entry.Text, ev.Entry.URL))
+				logMutex.Unlock()
 			}
 		}
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	// render pdf
 	var buf []byte
-	err = chromedp.Run(ctx,
-		chromedp.ActionFunc(func(ctx context.Context) error {
+	err = chromedp.Do(ctx,
+		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
 			if data == "" {
 				return nil
 			}
-			return network.SetCookie("pdfkit", data).
-				WithURL(p.addr).
-				WithHTTPOnly(true).
-				Do(ctx)
+			_, err := cdp.Call(ctx, t, network.SetCookie, network.SetCookieParams{
+				Name:     "pdfkit",
+				Value:    data,
+				URL:      p.addr,
+				HTTPOnly: ptr(true),
+			})
+			return err
 		}),
 		chromedp.Navigate(url),
 		chromedp.WaitReady("body"),
-		chromedp.Evaluate(awaitFonts, nil, func(params *runtime.EvaluateParams) *runtime.EvaluateParams {
-			return params.WithAwaitPromise(true)
+		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			_, err := chromedp.Evaluate[bool](awaitFonts, chromedp.EvalAwaitPromise)(ctx, t)
+			return err
 		}),
-		chromedp.ActionFunc(func(ctx context.Context) error {
-			var err error
-			buf, _, err = page.PrintToPDF().
-				WithLandscape(false).
-				WithDisplayHeaderFooter(false).
-				WithPrintBackground(true).
-				WithScale(1).
-				WithPaperWidth(8.27).   // A4 (210mm)
-				WithPaperHeight(11.69). // A4 (297mm)
-				WithPreferCSSPageSize(true).
-				Do(ctx)
+		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			res, err := cdp.Call(ctx, t, page.PrintToPDF, page.PrintToPDFParams{
+				Landscape:           ptr(false),
+				DisplayHeaderFooter: ptr(false),
+				PrintBackground:     ptr(true),
+				Scale:               1,
+				PaperWidth:          8.27,  // A4 (210mm)
+				PaperHeight:         11.69, // A4 (297mm)
+				PreferCSSPageSize:   ptr(true),
+			})
+			buf = res.Data
 			return err
 		}),
 	)
@@ -375,8 +365,11 @@ func (p *Printer) print(ctx context.Context, url, data string) ([]byte, error) {
 	}
 
 	// handle log errors
-	if len(logErrors) > 0 {
-		return nil, &LogError{Lines: logErrors}
+	logMutex.Lock()
+	lines := logErrors
+	logMutex.Unlock()
+	if len(lines) > 0 {
+		return nil, &LogError{Lines: lines}
 	}
 
 	// cancel context
@@ -496,4 +489,8 @@ func makeID() string {
 
 	// return hex
 	return hex.EncodeToString(id)
+}
+
+func ptr[T any](v T) *T {
+	return &v
 }
