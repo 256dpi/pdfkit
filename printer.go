@@ -77,7 +77,7 @@ type Printer struct {
 	addr    string
 	group   sync.WaitGroup
 	jobs    sync.Map
-	mutex   sync.Mutex
+	mutex   sync.RWMutex
 	logger  func(interface{})
 }
 
@@ -221,20 +221,18 @@ func (p *Printer) process(job *job) ([]byte, error) {
 		job.assets["favicon.ico"] = []byte("")
 	}
 
-	// get queue
-	p.mutex.Lock()
-	queue := p.queue
-	p.mutex.Unlock()
-
-	// check queue
-	if queue == nil {
+	// queue job, holding a read lock so that Close does not close the queue
+	// while the job is checked and sent
+	p.mutex.RLock()
+	if p.queue == nil {
+		p.mutex.RUnlock()
 		return nil, ErrClosed
 	}
-
-	// queue job
 	select {
 	case p.queue <- job:
+		p.mutex.RUnlock()
 	case <-job.context.Done():
+		p.mutex.RUnlock()
 		return nil, ErrQueueTimeout
 	}
 
